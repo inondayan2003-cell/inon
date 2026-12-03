@@ -1,0 +1,530 @@
+//@version=6
+// GOLD AI 24H PREDICTOR (FORWARD TEST, NOT A VALIDATED MODEL)
+// One call per day at 10:00 Asia/Jerusalem (Mon-Thu, no Friday), valid until 10:00 the next day.
+// Score = the fixed ICT/SMC vote from research/predictor24.py:
+//   structure D + 4H + 1H  +  last liquidity sweep (24h)  +  sign(net nearby FVGs)  -  2 x premium/discount
+//   + sign(daily MACD hist) + sign(daily close - EMA200)
+// Research (research/PREDICTOR24_RESULTS.md): no verified edge. 2010-2026 ~49-58% by period, vs always-long ~46-57%.
+// The score is a bias, NOT a probability: it is not calibrated, so no % is shown.
+// No repainting: the whole engine runs on CLOSED 1H bars (request.security, [1] + lookahead_on),
+// daily/4H inputs are the last CLOSED daily/4H bars. A call never changes after it is made.
+indicator("GOLD AI 24H PREDICTOR (forward test)", shorttitle = "GOLD 24H", overlay = true,
+     max_boxes_count = 500, max_labels_count = 500)
+
+// ---------------------------------------------------------------- inputs
+grpM = "Model (frozen before the forward test)"
+band     = input.float(2.0, "NEUTRAL when |score| <", minval = 0.0, step = 0.5, group = grpM)
+flatK    = input.float(0.15, "Flat move (x daily ATR)", minval = 0.0, step = 0.05, group = grpM,
+     tooltip = "A 24h move smaller than this is 'no significant change': not a hit, not a miss.")
+costUsd  = input.float(0.35, "Trading cost per trade ($)", minval = 0.0, step = 0.05, group = grpM)
+grpT = "Forward test"
+fwdStart = input.time(timestamp("2026-12-07T00:00:00+02:00"), "Forward test starts", group = grpT,
+     tooltip = "Predictions before this date are BACKFILL: recomputed from history when the script loads. Only predictions from this date count as the forward test.")
+minN     = input.int(250, "Graded calls needed before any claim", minval = 50, group = grpT)
+grpV = "Display"
+showDash = input.bool(true, "Prediction dashboard", group = grpV)
+showPerf = input.bool(true, "Performance dashboard", group = grpV)
+showBox  = input.bool(true, "Prediction boxes on chart", group = grpV)
+dashPos  = input.string(position.top_right, "Dashboard position", options = [position.top_right, position.top_left, position.bottom_right, position.bottom_left], group = grpV)
+perfPos  = input.string(position.bottom_right, "Performance position", options = [position.top_right, position.top_left, position.bottom_right, position.bottom_left], group = grpV)
+
+const string TZ = "Asia/Jerusalem"
+const int HOUR = 3600000
+const int DAY = 86400000
+color GREEN  = #1db954
+color RED    = #e5484d
+color YELLOW = #f5c400
+color GREY   = #8a8f98
+
+// ---------------------------------------------------------------- building blocks (run inside requested contexts)
+// Market structure: confirmed pivots (L left/right, known L bars later). Close above the last unbroken swing high = BOS up.
+// State flips = CHOCH. Returns +1 bullish, -1 bearish, 0 undefined.
+f_structure(int L) =>
+    var int st = 0
+    var float sh = na
+    var float sl = na
+    bool ph = ta.highest(high, 2 * L + 1) == high[L]
+    bool pl = ta.lowest(low, 2 * L + 1) == low[L]
+    if bar_index >= 2 * L
+        if ph
+            sh := high[L]
+        if pl
+            sl := low[L]
+    if not na(sh) and close > sh
+        st := 1
+        sh := na
+    else if not na(sl) and close < sl
+        st := -1
+        sl := na
+    st
+
+// Liquidity: untaken swing highs (buy-side) / lows (sell-side). Sweep = trade through a level and close back inside.
+// Returns +1 (sell-side swept, bullish), -1 (buy-side swept, bearish) if it happened in the last 24 bars, else 0.
+f_sweep(int L) =>
+    var array<float> bsl = array.new<float>()
+    var array<float> ssl = array.new<float>()
+    var int lastSweep = 0
+    var int lastBar = -100000
+    bool ph = ta.highest(high, 2 * L + 1) == high[L]
+    bool pl = ta.lowest(low, 2 * L + 1) == low[L]
+    if bar_index >= 2 * L
+        if ph
+            array.push(bsl, high[L])
+            if array.size(bsl) > 40
+                array.shift(bsl)
+        if pl
+            array.push(ssl, low[L])
+            if array.size(ssl) > 40
+                array.shift(ssl)
+    float hiTaken = na
+    if array.size(bsl) > 0
+        for i = array.size(bsl) - 1 to 0
+            float lvl = array.get(bsl, i)
+            if high > lvl
+                hiTaken := na(hiTaken) ? lvl : math.max(hiTaken, lvl)
+                array.remove(bsl, i)
+    if not na(hiTaken) and close < hiTaken
+        lastSweep := -1
+        lastBar := bar_index
+    float loTaken = na
+    if array.size(ssl) > 0
+        for i = array.size(ssl) - 1 to 0
+            float lvl = array.get(ssl, i)
+            if low < lvl
+                loTaken := na(loTaken) ? lvl : math.min(loTaken, lvl)
+                array.remove(ssl, i)
+    if not na(loTaken) and close > loTaken
+        lastSweep := 1
+        lastBar := bar_index
+    bar_index - lastBar < 24 ? lastSweep : 0
+
+// Fair value gaps on closed bars (min size 0.05 daily ATR). Filled gaps are removed.
+// Returns the net count of active gaps near price: bullish within 3 ATR below minus bearish within 3 ATR above (capped +-5).
+f_fvg(float atrD) =>
+    var array<float> buB = array.new<float>()
+    var array<float> buT = array.new<float>()
+    var array<float> beB = array.new<float>()
+    var array<float> beT = array.new<float>()
+    float net = 0.0
+    if not na(atrD) and atrD > 0 and bar_index >= 2
+        if array.size(buB) > 0
+            for i = array.size(buB) - 1 to 0
+                if low <= array.get(buB, i)
+                    array.remove(buB, i)
+                    array.remove(buT, i)
+        if array.size(beB) > 0
+            for i = array.size(beB) - 1 to 0
+                if high >= array.get(beT, i)
+                    array.remove(beB, i)
+                    array.remove(beT, i)
+        if low > high[2] and low - high[2] >= 0.05 * atrD
+            array.push(buB, high[2])
+            array.push(buT, low)
+            if array.size(buB) > 60
+                array.shift(buB)
+                array.shift(buT)
+        if high < low[2] and low[2] - high >= 0.05 * atrD
+            array.push(beB, high)
+            array.push(beT, low[2])
+            if array.size(beB) > 60
+                array.shift(beB)
+                array.shift(beT)
+        int nb = 0
+        int ns = 0
+        if array.size(buT) > 0
+            for i = 0 to array.size(buT) - 1
+                if close - array.get(buT, i) <= 3 * atrD
+                    nb += 1
+        if array.size(beB) > 0
+            for i = 0 to array.size(beB) - 1
+                if array.get(beB, i) - close <= 3 * atrD
+                    ns += 1
+        net := math.max(-5, math.min(5, nb - ns))
+    net
+
+// Daily context: values of the last CLOSED daily bar.
+f_daily() =>
+    int st = f_structure(3)
+    [m, s, h] = ta.macd(close, 12, 26, 9)
+    float e200 = ta.ema(close, 200)
+    float a = ta.atr(14)
+    float hh = ta.highest(high, 20)
+    float ll = ta.lowest(low, 20)
+    float r = ta.rsi(close, 14)
+    [dip, dim, adx] = ta.dmi(14, 14)
+    float rk = ta.percentrank(a, 252)
+    [st[1], h[1], e200[1], close[1], hh[1], ll[1], a[1], r[1], adx[1], rk[1]]
+
+f_h4() =>
+    int st = f_structure(3)
+    st[1]
+
+// Statistics over the record arrays, for records with fromT <= time < toT. Writes 13 values into `out`:
+// 0 total(non-void) 1 hits 2 misses 3 flat 4 neutral 5 bullN 6 bullHits 7 bearN 8 bearHits
+// 9 always-up hits on the same graded days 10 pnl$ sum 11 directional calls 12 first record time
+f_stats(array<int> rT, array<int> rD, array<int> rR, array<float> rP, array<int> rU, int fromT, int toT, array<float> out) =>
+    array.fill(out, 0.0)
+    array.set(out, 12, na)
+    if array.size(rT) > 0
+        for i = 0 to array.size(rT) - 1
+            int t = array.get(rT, i)
+            if t >= fromT and t < toT
+                int d = array.get(rD, i)
+                int r = array.get(rR, i)
+                if na(array.get(out, 12))
+                    array.set(out, 12, t)
+                array.set(out, 0, array.get(out, 0) + 1)
+                if r == 1 or r == -1
+                    array.set(out, r == 1 ? 1 : 2, array.get(out, r == 1 ? 1 : 2) + 1)
+                    array.set(out, d == 1 ? 5 : 7, array.get(out, d == 1 ? 5 : 7) + 1)
+                    if r == 1
+                        array.set(out, d == 1 ? 6 : 8, array.get(out, d == 1 ? 6 : 8) + 1)
+                    if array.get(rU, i) == 1
+                        array.set(out, 9, array.get(out, 9) + 1)
+                else if r == 0
+                    array.set(out, 3, array.get(out, 3) + 1)
+                else if r == 2
+                    array.set(out, 4, array.get(out, 4) + 1)
+                if d != 0
+                    array.set(out, 10, array.get(out, 10) + array.get(rP, i))
+                    array.set(out, 11, array.get(out, 11) + 1)
+    out
+
+// ---------------------------------------------------------------- the engine (evaluated on the 1H timeframe)
+f_engine() =>
+    [stD, macdD, e200D, closeD, hi20, lo20, atrD, rsiD, adxD, rkD] = request.security(syminfo.tickerid, "D", f_daily(), lookahead = barmerge.lookahead_on)
+    int st4 = request.security(syminfo.tickerid, "240", f_h4(), lookahead = barmerge.lookahead_on)
+    int st1 = f_structure(5)
+    int sweep = f_sweep(5)
+    float fvgNet = f_fvg(atrD)
+    float pdv = hi20 > lo20 ? (close - lo20) / (hi20 - lo20) - 0.5 : na
+    float score = stD + st4 + st1 + sweep + math.sign(fvgNet) - 2 * pdv + math.sign(macdD) + math.sign(closeD - e200D)
+
+    int tc = time_close
+    // the open prediction
+    var int   pTime = na
+    var int   pExp = na
+    var int   pDir = 0
+    var float pScore = na
+    var float pEntry = na
+    var float pAtr = na
+    var bool  pOpen = false
+    // its components (dashboard)
+    var float cStD = na
+    var float cSt4 = na
+    var float cSt1 = na
+    var float cSweep = na
+    var float cFvg = na
+    var float cPd = na
+    var float cMacd = na
+    var float cTrend = na
+    var float cRsi = na
+    var float cAdx = na
+    var float cRk = na
+    // last resolved prediction
+    var int   lTime = na
+    var int   lDir = 0
+    var int   lRes = 0
+    var float lEntry = na
+    var float lExit = na
+    // immutable ledger: time, direction, result (1 hit, -1 miss, 0 flat, 2 neutral), pnl $, actual direction
+    var array<int>   rT = array.new<int>()
+    var array<int>   rD = array.new<int>()
+    var array<int>   rR = array.new<int>()
+    var array<float> rP = array.new<float>()
+    var array<int>   rU = array.new<int>()
+    var int fVoid = 0
+    var int bVoid = 0
+    var array<float> fS = array.new<float>(13, 0.0)
+    var array<float> bS = array.new<float>(13, 0.0)
+    var array<float> w30 = array.new<float>(13, 0.0)
+    var array<float> w90 = array.new<float>(13, 0.0)
+    bool changed = false
+
+    // 1) resolve the open prediction at 10:00 the next day (local time, DST-safe)
+    if pOpen and tc >= pExp
+        if tc == pExp
+            float mv = close - pEntry
+            int res = pDir == 0 ? 2 : math.abs(mv) < flatK * pAtr ? 0 : math.sign(mv) == pDir ? 1 : -1
+            array.push(rT, pTime)
+            array.push(rD, pDir)
+            array.push(rR, res)
+            array.push(rP, pDir * mv - costUsd)
+            array.push(rU, mv > 0 ? 1 : mv < 0 ? -1 : 0)
+            if array.size(rT) > 2000
+                array.shift(rT)
+                array.shift(rD)
+                array.shift(rR)
+                array.shift(rP)
+                array.shift(rU)
+            lTime := pTime
+            lDir := pDir
+            lRes := res
+            lEntry := pEntry
+            lExit := close
+        else
+            // no bar closing exactly at the expiry (holiday / data gap): VOID, never graded
+            if pTime >= fwdStart
+                fVoid += 1
+            else
+                bVoid += 1
+        pOpen := false
+        changed := true
+
+    // 2) make today's prediction on the 1H bar that closes at 10:00 Asia/Jerusalem, Mon-Thu
+    int dw = dayofweek(tc, TZ)
+    bool isPredBar = hour(tc, TZ) == 10 and minute(tc, TZ) == 0 and dw >= dayofweek.monday and dw <= dayofweek.thursday
+    if isPredBar and not na(score) and not na(atrD) and atrD > 0
+        pTime := tc
+        int target = tc + DAY
+        pExp := target + (10 - hour(target, TZ)) * HOUR
+        pDir := score >= band ? 1 : score <= -band ? -1 : 0
+        pScore := score
+        pEntry := close
+        pAtr := atrD
+        pOpen := true
+        cStD := stD
+        cSt4 := st4
+        cSt1 := st1
+        cSweep := sweep
+        cFvg := fvgNet
+        cPd := pdv
+        cMacd := macdD
+        cTrend := closeD - e200D
+        cRsi := rsiD
+        cAdx := adxD
+        cRk := rkD
+        changed := true
+
+    if changed
+        f_stats(rT, rD, rR, rP, rU, fwdStart, 2147483647000, fS)
+        f_stats(rT, rD, rR, rP, rU, 0, fwdStart, bS)
+        f_stats(rT, rD, rR, rP, rU, tc - 30 * DAY, 2147483647000, w30)
+        f_stats(rT, rD, rR, rP, rU, tc - 90 * DAY, 2147483647000, w90)
+
+    float f0 = array.get(fS, 0)
+    float f1 = array.get(fS, 1)
+    float f2 = array.get(fS, 2)
+    float f3 = array.get(fS, 3)
+    float f4 = array.get(fS, 4)
+    float f5 = array.get(fS, 5)
+    float f6 = array.get(fS, 6)
+    float f7 = array.get(fS, 7)
+    float f8 = array.get(fS, 8)
+    float f9 = array.get(fS, 9)
+    float f10 = array.get(fS, 10)
+    float f11 = array.get(fS, 11)
+    float f12 = array.get(fS, 12)
+    float b0 = array.get(bS, 0)
+    float b1 = array.get(bS, 1)
+    float b2 = array.get(bS, 2)
+    float b3 = array.get(bS, 3)
+    float b4 = array.get(bS, 4)
+    float b5 = array.get(bS, 5)
+    float b6 = array.get(bS, 6)
+    float b7 = array.get(bS, 7)
+    float b8 = array.get(bS, 8)
+    float b9 = array.get(bS, 9)
+    float b10 = array.get(bS, 10)
+    float b11 = array.get(bS, 11)
+    float b12 = array.get(bS, 12)
+    float w30n = array.get(w30, 1) + array.get(w30, 2)
+    float w30h = array.get(w30, 1)
+    float w90n = array.get(w90, 1) + array.get(w90, 2)
+    float w90h = array.get(w90, 1)
+    // only CLOSED-bar values leave the 1H context
+    [pTime[1], pExp[1], pDir[1], pScore[1], pEntry[1], pAtr[1],
+     cStD[1], cSt4[1], cSt1[1], cSweep[1], cFvg[1], cPd[1], cMacd[1], cTrend[1], cRsi[1], cAdx[1], cRk[1],
+     lTime[1], lDir[1], lRes[1], lEntry[1], lExit[1],
+     f0[1], f1[1], f2[1], f3[1], f4[1], f5[1], f6[1], f7[1], f8[1], f9[1], f10[1], f11[1], f12[1],
+     b0[1], b1[1], b2[1], b3[1], b4[1], b5[1], b6[1], b7[1], b8[1], b9[1], b10[1], b11[1], b12[1],
+     fVoid[1], bVoid[1], w30n[1], w30h[1], w90n[1], w90h[1]]
+
+[pTime, pExp, pDir, pScore, pEntry, pAtr,
+ cStD, cSt4, cSt1, cSweep, cFvg, cPd, cMacd, cTrend, cRsi, cAdx, cRk,
+ lTime, lDir, lRes, lEntry, lExit,
+ fTot, fHit, fMiss, fFlat, fNeu, fBuN, fBuH, fBeN, fBeH, fBase, fPnl, fTr, fFirst,
+ bTot, bHit, bMiss, bFlat, bNeu, bBuN, bBuH, bBeN, bBeH, bBase, bPnl, bTr, bFirst,
+ fVoid, bVoid, w30n, w30h, w90n, w90h] = request.security(syminfo.tickerid, "60", f_engine(), lookahead = barmerge.lookahead_on)
+
+// ---------------------------------------------------------------- helpers (chart)
+bool tfOk = timeframe.in_seconds(timeframe.period) <= 3600
+
+f_dirTxt(int d) => d == 1 ? "BULLISH" : d == -1 ? "BEARISH" : "NEUTRAL"
+f_dirCol(int d) => d == 1 ? GREEN : d == -1 ? RED : YELLOW
+f_arrow(float v) => na(v) ? "–" : v > 0 ? "▲" : v < 0 ? "▼" : "•"
+f_time(float t) => na(t) ? "–" : str.format_time(int(t), "dd/MM HH:mm", TZ)
+f_date(float t) => na(t) ? "–" : str.format_time(int(t), "dd/MM/yyyy", TZ)
+f_pct(float k, float n) => n > 0 ? str.tostring(100 * k / n, "#.0") + "% (" + str.tostring(k, "#") + "/" + str.tostring(n, "#") + ")" : "no data"
+
+// Wilson 95% interval
+f_wilson(float k, float n) =>
+    float lo = na
+    float hi = na
+    if n > 0
+        float z = 1.96
+        float p = k / n
+        float den = 1 + z * z / n
+        float c = (p + z * z / (2 * n)) / den
+        float h = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / den
+        lo := c - h
+        hi := c + h
+    [lo, hi]
+
+f_acc(float k, float n) =>
+    [lo, hi] = f_wilson(k, n)
+    n > 0 ? str.tostring(100 * k / n, "#.0") + "%  [" + str.tostring(100 * lo, "#") + "–" + str.tostring(100 * hi, "#") + "]  n=" + str.tostring(n, "#") : "no data"
+
+f_resTxt(int r) => r == 1 ? "✔ CORRECT" : r == -1 ? "✘ WRONG" : r == 0 ? "≈ FLAT" : "NEUTRAL (not graded)"
+
+// ---------------------------------------------------------------- drawings: one box per prediction, kept after expiry
+var array<int>   dT = array.new<int>()
+var array<box>   dB = array.new<box>()
+var array<label> dL = array.new<label>()
+
+bool newPred = tfOk and not na(pTime) and (na(pTime[1]) or pTime != pTime[1])
+bool newRes  = tfOk and not na(lTime) and (na(lTime[1]) or lTime != lTime[1])
+
+if newPred and showBox
+    color col = f_dirCol(pDir)
+    float pad = 0.35 * pAtr
+    box b = box.new(left = pTime, top = pEntry + pad, right = pExp, bottom = pEntry - pad, xloc = xloc.bar_time,
+         border_color = color.new(col, 30), border_width = 1, bgcolor = color.new(col, 88))
+    string txt = f_dirTxt(pDir) + "  score " + str.tostring(pScore, "+#.0;-#.0") + "\n" + f_time(pTime) + " → " + f_time(pExp)
+    label l = label.new(x = pTime, y = pEntry + pad, text = txt, xloc = xloc.bar_time, style = label.style_label_lower_left,
+         color = color.new(col, 15), textcolor = color.black, size = size.small)
+    array.push(dT, pTime)
+    array.push(dB, b)
+    array.push(dL, l)
+    if array.size(dT) > 240
+        array.shift(dT)
+        box.delete(array.shift(dB))
+        label.delete(array.shift(dL))
+
+if newRes and showBox and array.size(dT) > 0
+    for i = array.size(dT) - 1 to 0
+        if array.get(dT, i) == lTime
+            label l = array.get(dL, i)
+            box b = array.get(dB, i)
+            float mv = lExit - lEntry
+            string res = f_resTxt(lRes) + "  " + str.tostring(mv, "+#.00;-#.00") + "$"
+            label.set_text(l, label.get_text(l) + "\n" + res)
+            color rc = lRes == 1 ? GREEN : lRes == -1 ? RED : GREY
+            box.set_border_color(b, rc)
+            box.set_border_width(b, 2)
+            break
+
+// ---------------------------------------------------------------- alerts: right after the 10:00 call, once per day
+alertcondition(newPred and barstate.isrealtime and pDir == 1, "Daily Bullish Prediction", "GOLD 24H: BULLISH call at 10:00 (forward test, not validated)")
+alertcondition(newPred and barstate.isrealtime and pDir == -1, "Daily Bearish Prediction", "GOLD 24H: BEARISH call at 10:00 (forward test, not validated)")
+alertcondition(newPred and barstate.isrealtime and pDir == 0, "Daily Neutral Prediction", "GOLD 24H: NEUTRAL at 10:00 (forward test, not validated)")
+
+varip int lastAlerted = 0
+if newPred and barstate.isrealtime and pTime != lastAlerted
+    lastAlerted := pTime
+    alert("GOLD 24H " + f_dirTxt(pDir) + " | score " + str.tostring(pScore, "+#.0;-#.0") + " | entry " +
+         str.tostring(pEntry, format.mintick) + " | " + f_time(pTime) + " → " + f_time(pExp) + " | forward test, not validated",
+         alert.freq_once_per_bar)
+
+// ---------------------------------------------------------------- dashboards
+f_row(table t, int r, string k, string v, color vc) =>
+    table.cell(t, 0, r, k, text_color = color.white, bgcolor = #1e222d, text_size = size.small, text_halign = text.align_left)
+    table.cell(t, 1, r, v, text_color = vc, bgcolor = #131722, text_size = size.small, text_halign = text.align_left)
+
+f_p(table t, int row, string k, string fv, string bv) =>
+    table.cell(t, 0, row, k, text_color = color.white, bgcolor = #1e222d, text_size = size.small, text_halign = text.align_left)
+    table.cell(t, 1, row, fv, text_color = color.white, bgcolor = #131722, text_size = size.small)
+    table.cell(t, 2, row, bv, text_color = GREY, bgcolor = #131722, text_size = size.small)
+
+var table dash = table.new(dashPos, 2, 18, border_width = 1, border_color = #2a2e39)
+var table perf = table.new(perfPos, 3, 18, border_width = 1, border_color = #2a2e39)
+
+if barstate.islast
+    if not tfOk
+        table.cell(dash, 0, 0, "GOLD 24H: use a chart timeframe of 1H or lower (the 10:00 call needs intraday bars).",
+             text_color = color.white, bgcolor = RED, text_size = size.small)
+    else if showDash
+        bool validated = fHit + fMiss >= minN and fHit + fMiss > 0
+        [lo, hi] = f_wilson(fHit, fHit + fMiss)
+        float baseRate = fHit + fMiss > 0 ? fBase / (fHit + fMiss) : na
+        bool edge = validated and lo > baseRate
+        int r = 0
+        table.cell(dash, 0, r, "GOLD AI 24H PREDICTOR", text_color = color.white, bgcolor = #2a2e39, text_size = size.normal)
+        table.merge_cells(dash, 0, r, 1, r)
+        r += 1
+        f_row(dash, r, "Status", edge ? "Measured edge (n=" + str.tostring(fHit + fMiss, "#") + "), needs independent review" :
+             "FORWARD TEST · NOT VALIDATED (" + str.tostring(fHit + fMiss, "#") + "/" + str.tostring(minN) + " graded)", edge ? GREEN : YELLOW)
+        r += 1
+        f_row(dash, r, "Asset", syminfo.tickerid, color.white)
+        r += 1
+        f_row(dash, r, "Daily Prediction", na(pTime) ? "waiting for 10:00" : f_dirTxt(pDir), f_dirCol(pDir))
+        r += 1
+        f_row(dash, r, "Bias score", na(pScore) ? "–" : str.tostring(pScore, "+#.0;-#.0") + "  (NEUTRAL inside ±" + str.tostring(band) + ")", f_dirCol(pDir))
+        r += 1
+        f_row(dash, r, "Bull / Bear probability", "not shown: score is not calibrated", GREY)
+        r += 1
+        f_row(dash, r, "Market Structure D/4H/1H", f_arrow(cStD) + " " + f_arrow(cSt4) + " " + f_arrow(cSt1), color.white)
+        r += 1
+        f_row(dash, r, "Liquidity (24h sweep)", na(cSweep) ? "–" : cSweep > 0 ? "Sell-side swept → bullish" : cSweep < 0 ? "Buy-side swept → bearish" : "no sweep", color.white)
+        r += 1
+        f_row(dash, r, "FVG (net nearby)", na(cFvg) ? "–" : cFvg > 0 ? "Bullish +" + str.tostring(cFvg, "#") : cFvg < 0 ? "Bearish " + str.tostring(cFvg, "#") : "balanced", color.white)
+        r += 1
+        f_row(dash, r, "Premium / Discount (20D)", na(cPd) ? "–" : cPd > 0.05 ? "Premium (" + str.tostring(100 * (cPd + 0.5), "#") + "%)" :
+             cPd < -0.05 ? "Discount (" + str.tostring(100 * (cPd + 0.5), "#") + "%)" : "Equilibrium", color.white)
+        r += 1
+        f_row(dash, r, "Momentum (D)", na(cMacd) ? "–" : (cMacd > 0 ? "MACD ▲" : "MACD ▼") + "  RSI " + str.tostring(cRsi, "#") + "  ADX " + str.tostring(cAdx, "#"), color.white)
+        r += 1
+        f_row(dash, r, "Trend (D close vs EMA200)", na(cTrend) ? "–" : cTrend > 0 ? "Above" : "Below", color.white)
+        r += 1
+        f_row(dash, r, "Volatility (ATR rank 1Y)", na(cRk) ? "–" : (cRk > 66 ? "High" : cRk < 33 ? "Low" : "Medium") + " (" + str.tostring(cRk, "#") + ")", color.white)
+        r += 1
+        f_row(dash, r, "Prediction Time", f_time(pTime), color.white)
+        r += 1
+        f_row(dash, r, "Expiration", f_time(pExp), color.white)
+        r += 1
+        f_row(dash, r, "Last result", na(lTime) ? "–" : f_date(lTime) + " " + f_dirTxt(lDir) + "  " + f_resTxt(lRes), lRes == 1 ? GREEN : lRes == -1 ? RED : GREY)
+
+    if tfOk and showPerf
+        int r = 0
+        table.cell(perf, 0, r, "PERFORMANCE (measured, finished calls only)", text_color = color.white, bgcolor = #2a2e39, text_size = size.small)
+        table.merge_cells(perf, 0, r, 2, r)
+        r += 1
+        table.cell(perf, 0, r, "", bgcolor = #1e222d)
+        table.cell(perf, 1, r, "FORWARD (live)", text_color = YELLOW, bgcolor = #1e222d, text_size = size.small)
+        table.cell(perf, 2, r, "BACKFILL (recomputed)", text_color = GREY, bgcolor = #1e222d, text_size = size.small)
+        r += 1
+        f_p(perf, r, "From", f_date(fwdStart), f_date(bFirst))
+        r += 1
+        f_p(perf, r, "Total Predictions", str.tostring(fTot, "#"), str.tostring(bTot, "#"))
+        r += 1
+        f_p(perf, r, "Correct", str.tostring(fHit, "#"), str.tostring(bHit, "#"))
+        r += 1
+        f_p(perf, r, "Incorrect", str.tostring(fMiss, "#"), str.tostring(bMiss, "#"))
+        r += 1
+        f_p(perf, r, "No significant move (flat)", str.tostring(fFlat, "#"), str.tostring(bFlat, "#"))
+        r += 1
+        f_p(perf, r, "Neutral", str.tostring(fNeu, "#"), str.tostring(bNeu, "#"))
+        r += 1
+        f_p(perf, r, "Void (missing data)", str.tostring(fVoid, "#"), str.tostring(bVoid, "#"))
+        r += 1
+        f_p(perf, r, "Overall Accuracy [95% CI]", f_acc(fHit, fHit + fMiss), f_acc(bHit, bHit + bMiss))
+        r += 1
+        f_p(perf, r, "Bullish Accuracy", f_pct(fBuH, fBuN), f_pct(bBuH, bBuN))
+        r += 1
+        f_p(perf, r, "Bearish Accuracy", f_pct(fBeH, fBeN), f_pct(bBeH, bBeN))
+        r += 1
+        f_p(perf, r, "Baseline: always up, same days", f_pct(fBase, fHit + fMiss), f_pct(bBase, bHit + bMiss))
+        r += 1
+        f_p(perf, r, "Avg $ per call after cost", fTr > 0 ? str.tostring(fPnl / fTr, "+#.00;-#.00") : "no data", bTr > 0 ? str.tostring(bPnl / bTr, "+#.00;-#.00") : "no data")
+        r += 1
+        table.cell(perf, 0, r, "Last 30 Days Accuracy (all)", text_color = color.white, bgcolor = #1e222d, text_size = size.small, text_halign = text.align_left)
+        table.cell(perf, 1, r, f_pct(w30h, w30n), text_color = color.white, bgcolor = #131722, text_size = size.small)
+        table.merge_cells(perf, 1, r, 2, r)
+        r += 1
+        table.cell(perf, 0, r, "Last 90 Days Accuracy (all)", text_color = color.white, bgcolor = #1e222d, text_size = size.small, text_halign = text.align_left)
+        table.cell(perf, 1, r, f_pct(w90h, w90n), text_color = color.white, bgcolor = #131722, text_size = size.small)
+        table.merge_cells(perf, 1, r, 2, r)
+        r += 1
+        table.cell(perf, 0, r, "Accuracy = correct / (correct + incorrect). Flat, neutral, void and unfinished calls excluded. Backfill is not live evidence.",
+             text_color = GREY, bgcolor = #131722, text_size = size.tiny)
+        table.merge_cells(perf, 0, r, 2, r)
