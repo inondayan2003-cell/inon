@@ -657,6 +657,10 @@ class ChannelFadeStrategy:
     BE = True
     DIR = 1                       # 1 = נגד תנועת 4 השעות (כמו הערוץ), -1 = עם התנועה (המשך אחרי תיקון)
     LIMIT_H, HOLD_H, GAP_H = 2, 24, 2.5
+    # מסנן מגמה (נוסף 6/12/2026 אחרי ניתוח 72 עסקאות חיות: קניות נגד מגמת 3 ימים הפסידו 5.1R, הכל מפסיד 9R):
+    # נכנסים רק בכיוון המגמה של TREND_H שעות (פולבק), כלומר קנייה רק מעל הממוצע ומכירה רק מתחתיו.
+    # עד שנצברו TREND_MIN_N שעות היסטוריה (יום ראשון אחרי הפעלה) המסנן לא פעיל.
+    TREND, TREND_H, TREND_MIN_N = True, 72, 24
 
     def __init__(self, cfg: Settings, state: dict | None = None, ids: dict | None = None, **params):
         st = state or {}
@@ -665,6 +669,7 @@ class ChannelFadeStrategy:
         for k, v in params.items():   # למחקר: FADE / WIDTH / BE / BOUNCE_MIN וכו'
             setattr(self, k.upper(), v)
         self.closes: list = st.get("closes", [])
+        self.slow: list = st.get("slow", [])   # [שניות UTC, מחיר] אחד לשעה, ל-TREND_H השעות האחרונות
         self.done: list = st.get("done", [])
         self.setup: dict | None = st.get("setup")
         self.trade: dict | None = st.get("trade")
@@ -672,8 +677,15 @@ class ChannelFadeStrategy:
         self.check: dict | None = st.get("check")   # הבדיקה האחרונה בתוך חלון: מה נמדד ולמה כן/לא נשלח סיגנל
 
     def to_state(self) -> dict:
-        return {"closes": self.closes, "done": self.done, "setup": self.setup, "trade": self.trade,
-                "last_fire": self.last_fire, "check": self.check}
+        return {"closes": self.closes, "slow": self.slow, "done": self.done, "setup": self.setup,
+                "trade": self.trade, "last_fire": self.last_fire, "check": self.check}
+
+    def _counter_trend(self, close: float, d: int) -> bool:
+        """True אם הכיוון d (1 = קנייה) נגד הממוצע של TREND_H השעות האחרונות. בלי מספיק היסטוריה: False."""
+        if not self.TREND or len(self.slow) < self.TREND_MIN_N:
+            return False
+        ref = sum(c for _, c in self.slow) / len(self.slow)
+        return (close < ref) if d == 1 else (close > ref)
 
     def _close_trade(self, t, exit_px, status, r) -> dict:
         x = {k: v for k, v in self.trade.items() if k in Trade.__dataclass_fields__}
@@ -724,6 +736,8 @@ class ChannelFadeStrategy:
         past4 = [c for ts, c in self.closes if ts <= now - 4 * 3600]
         pastb = [c for ts, c in self.closes if ts <= now - self.BOUNCE_MIN * 60]
         self.closes = (self.closes + [[now, close]])[-60:]
+        if not self.slow or now - self.slow[-1][0] >= 3600:
+            self.slow = (self.slow + [[now, close]])[-self.TREND_H:]
         il = t.tz_convert(self.TZ)
         h = il.hour + il.minute / 60
         win = next((w for w in self.WINDOWS if w[0] <= h < w[1]), None) if il.weekday() < 5 else None
@@ -738,7 +752,8 @@ class ChannelFadeStrategy:
                    f"פחות מ-{self.GAP_H:g} שעות מהסיגנל הקודם" if not fresh else
                    "אין מספיק היסטוריה (4 שעות)" if m4 is None or mb is None else
                    f"תנועת 4 שעות {m4:+.1f}$, צריך לפחות ±{self.FADE * k:.1f}$" if abs(m4) < self.FADE * k else
-                   f"עוד אין תיקון ב-{self.BOUNCE_MIN} דקות ({mb:+.1f}$)" if (m4 < 0) != (mb > 0) else "")
+                   f"עוד אין תיקון ב-{self.BOUNCE_MIN} דקות ({mb:+.1f}$)" if (m4 < 0) != (mb > 0) else
+                   f"נגד מגמת {self.TREND_H} שעות" if self._counter_trend(close, (1 if m4 < 0 else -1) * self.DIR) else "")
             self.check = {"t": t.isoformat(), "window": win[2], "price": round(close, 2),
                           "m4": None if m4 is None else round(m4, 1), "mb": None if mb is None else round(mb, 1),
                           "reason": why or "נשלח סיגנל"}
@@ -748,6 +763,8 @@ class ChannelFadeStrategy:
             m4, mb = close - past4[-1], close - pastb[-1]
             d = 1 if m4 <= -self.FADE * k and mb > 0 else -1 if m4 >= self.FADE * k and mb < 0 else 0
             d *= self.DIR
+            if d and self._counter_trend(close, d):
+                d = 0
             if d:
                 entry = float(round(close - d * self.NEAR * k))   # מספרים שלמים, כמו בערוץ
                 far = float(round(entry - d * self.WIDTH * k))

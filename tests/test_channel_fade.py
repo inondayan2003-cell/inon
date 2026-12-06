@@ -92,3 +92,22 @@ def test_cancel_and_combined_state():
     s = Strategy(CFG)
     s2 = Strategy(CFG, s.to_state())
     assert s2.channel.to_state() == s.channel.to_state()
+
+
+def _with_slow(ref):
+    st, t = warmed()
+    st.slow = [[t.timestamp() - 3600 * (30 - i), ref] for i in range(30)]   # 30 שעות היסטוריה סביב ref
+    return st, t
+
+
+def test_trend_filter_blocks_counter_trend_buy():
+    st, t = _with_slow(4300.0)   # המחיר (4152) מתחת לממוצע 3 ימים: קנייה אחרי ירידה = נגד המגמה
+    ev = st.on_bar(bar(t, 4152.0))
+    assert not [e for e in ev if e["type"] == "cf_signal"]
+    assert "מגמת" in st.check["reason"]
+
+
+def test_trend_filter_allows_with_trend_buy():
+    st, t = _with_slow(4000.0)   # המחיר מעל הממוצע: קנייה אחרי ירידה = פולבק עם המגמה
+    ev = st.on_bar(bar(t, 4152.0))
+    assert [e for e in ev if e["type"] == "cf_signal"]
