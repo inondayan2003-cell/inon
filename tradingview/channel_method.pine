@@ -1,0 +1,140 @@
+//@version=6
+// שיטת הערוץ (Cryptonew84), אותם כללים כמו ChannelFadeStrategy בבוט. להדביק ב-Pine Editor על גרף 5 דקות (5m) של זהב.
+// חלונות (שעון ישראל, שני-שישי): 09:15-10:30, 14:00-16:15, 17:15-19:45. סיגנל אחד לכל היותר בכל חלון.
+// קנייה: ירידה של 10$ לפחות ב-4 שעות + עלייה ב-15 הדקות האחרונות (מכירה: הפוך). אזור לימיט 5$, SL 10$ מעבר לאזור,
+// TP1/TP2/TP3 = +5/+10/+15$, שליש בכל יעד, אחרי TP1 הסטופ זז לכניסה. מסנן מגמה (72 שעות) כמו בבוט, אפשר לכבות.
+// אזור צהוב = כניסה, אזור סגול = סטופ, קווים ירוקים = יעדים. Strategy Tester מראה את התוצאות על ההיסטוריה.
+strategy("Gold Channel Method", overlay = true, initial_capital = 10000, pyramiding = 3,
+     commission_type = strategy.commission.cash_per_contract, commission_value = 0.35,
+     max_boxes_count = 500, max_lines_count = 500, max_labels_count = 500)
+
+fade      = input.float(10.0, "תנועת 4 שעות מינימלית ($)", minval = 1)
+bounceMin = input.int(15, "דקות תיקון", minval = 5)
+width     = input.float(5.0, "רוחב אזור הכניסה ($)", minval = 1)
+slGap     = input.float(10.0, "SL מעבר לאזור ($)", minval = 1)
+tp1d      = input.float(5.0, "TP1 ($ מהכניסה)", minval = 1)
+tp2d      = input.float(10.0, "TP2 ($ מהכניסה)", minval = 1)
+tp3d      = input.float(15.0, "TP3 ($ מהכניסה)", minval = 1)
+useBE     = input.bool(true, "אחרי TP1 להזיז SL לכניסה")
+useTrend  = input.bool(true, "מסנן מגמה (רק בכיוון ממוצע 72 שעות)")
+trendH    = input.int(72, "שעות למסנן המגמה", minval = 6)
+limitH    = input.float(2.0, "תוקף הלימיט (שעות)", minval = 0.5)
+holdH     = input.float(24.0, "סגירה אחרי (שעות)", minval = 1)
+gapH      = input.float(2.5, "מינימום שעות בין סיגנלים", minval = 0)
+riskPct   = input.float(1.0, "סיכון לעסקה (% מהיתרה)", minval = 0.1, step = 0.1)
+entryCol  = input.color(color.new(color.yellow, 80), "אזור כניסה")
+stopCol   = input.color(color.new(color.purple, 85), "אזור סטופ")
+tpCol     = input.color(color.new(color.green, 30), "קווי יעדים")
+showWin   = input.bool(true, "להציג את חלונות השעות ברקע")
+
+TZ    = "Asia/Jerusalem"
+REF   = 4150.0
+tfMin = timeframe.in_seconds() / 60.0
+n4    = math.max(1, math.round(240 / tfMin))
+nb    = math.max(1, math.round(bounceMin / tfMin))
+trendAvg = ta.sma(close, math.max(1, math.round(trendH * 60 / tfMin)))
+
+// חלון נוכחי לפי שעת הסגירה של הנר בשעון ישראל
+hIL = hour(time_close, TZ) + minute(time_close, TZ) / 60.0
+dow = dayofweek(time_close, TZ)
+weekday = dow >= dayofweek.monday and dow <= dayofweek.friday
+win = not weekday ? 0 : hIL >= 9.25 and hIL < 10.5 ? 1 : hIL >= 14.0 and hIL < 16.25 ? 2 : hIL >= 17.25 and hIL < 19.75 ? 3 : 0
+winKey = win == 0 ? "" : str.format("{0}-{1}-{2}-{3}", year(time_close, TZ), month(time_close, TZ), dayofmonth(time_close, TZ), win)
+bgcolor(showWin and win > 0 ? color.new(color.blue, 95) : na)
+
+var int   dir      = 0        // 1 קנייה, -1 מכירה, 0 אין סיגנל פעיל
+var float en       = na
+var float fa       = na
+var float sl       = na
+var float t1       = na
+var float t2       = na
+var float t3       = na
+var int   sigTime  = 0
+var int   fillTime = 0
+var int   lastFire = 0
+var bool  filled   = false
+var bool  beOn     = false
+var string lastKey = ""
+var box   zoneBox  = na
+var box   stopBox  = na
+var line  l1 = na
+var line  l2 = na
+var line  l3 = na
+
+finish() =>
+    // מקצרים את הציור עד הנר הנוכחי
+    box.set_right(zoneBox, bar_index)
+    box.set_right(stopBox, bar_index)
+    line.set_x2(l1, bar_index)
+    line.set_x2(l2, bar_index)
+    line.set_x2(l3, bar_index)
+
+// ---------- סיגנל חדש ----------
+k  = close / REF
+m4 = close - close[n4]
+mb = close - close[nb]
+fresh = lastFire == 0 or time_close - lastFire >= gapH * 3600000
+if barstate.isconfirmed and dir == 0 and strategy.position_size == 0 and win > 0 and winKey != lastKey and fresh
+    d = m4 <= -fade * k and mb > 0 ? 1 : m4 >= fade * k and mb < 0 ? -1 : 0
+    if d != 0 and useTrend and ((d == 1 and close < trendAvg) or (d == -1 and close > trendAvg))
+        d := 0
+    if d != 0
+        dir := d
+        en  := math.round(close - d * 0.5 * k)
+        fa  := math.round(en - d * width * k)
+        sl  := math.round(fa - d * slGap * k)
+        t1  := math.round(en + d * tp1d * k)
+        t2  := math.round(en + d * tp2d * k)
+        t3  := math.round(en + d * tp3d * k)
+        sigTime  := time_close
+        lastFire := time_close
+        lastKey  := winKey
+        filled := false
+        beOn   := false
+        qty = strategy.equity * riskPct / 100 / (math.abs(en - sl) * syminfo.pointvalue) / 3
+        side = d == 1 ? strategy.long : strategy.short
+        strategy.entry("T1", side, qty = qty, limit = en)
+        strategy.entry("T2", side, qty = qty, limit = en)
+        strategy.entry("T3", side, qty = qty, limit = en)
+        len = math.round(limitH * 60 / tfMin)
+        zoneBox := box.new(bar_index, math.max(en, fa), bar_index + len, math.min(en, fa), border_color = na, bgcolor = entryCol)
+        stopBox := box.new(bar_index, fa, bar_index + len, sl, border_color = na, bgcolor = stopCol)
+        l1 := line.new(bar_index, t1, bar_index + len, t1, color = tpCol, style = line.style_dashed)
+        l2 := line.new(bar_index, t2, bar_index + len, t2, color = tpCol, style = line.style_dashed)
+        l3 := line.new(bar_index, t3, bar_index + len, t3, color = tpCol, style = line.style_dashed)
+        txt = (d == 1 ? "BUY " : "SELL ") + str.tostring(en, "#") + "-" + str.tostring(fa, "#") +
+             "\nTP1 " + str.tostring(t1, "#") + "\nTP2 " + str.tostring(t2, "#") + "\nTP3 " + str.tostring(t3, "#") +
+             "\nSL " + str.tostring(sl, "#")
+        label.new(bar_index, sl, txt, style = d == 1 ? label.style_label_up : label.style_label_down,
+             color = color.new(d == 1 ? color.green : color.red, 40), textcolor = color.white, size = size.small)
+        alert(txt, alert.freq_once_per_bar_close)
+
+// ---------- ניהול ----------
+if dir != 0
+    if not filled and strategy.position_size != 0
+        filled   := true
+        fillTime := time
+    // לימיט שלא התמלא בזמן: מבטלים
+    if not filled and time_close - sigTime >= limitH * 3600000
+        strategy.cancel("T1")
+        strategy.cancel("T2")
+        strategy.cancel("T3")
+        finish()
+        dir := 0
+    if dir != 0
+        if not beOn and filled and (dir == 1 ? high >= t1 : low <= t1)
+            beOn := useBE
+        stopAfter = beOn ? en : sl
+        strategy.exit("X1", "T1", limit = t1, stop = sl)
+        strategy.exit("X2", "T2", limit = t2, stop = stopAfter)
+        strategy.exit("X3", "T3", limit = t3, stop = stopAfter)
+        if filled and time_close - fillTime >= holdH * 3600000
+            strategy.close_all(comment = "24 שעות")
+        // כל השלישים נסגרו
+        if filled and strategy.position_size == 0 and strategy.position_size[1] != 0
+            finish()
+            dir := 0
+
+if barstate.islast and timeframe.in_seconds() != 300
+    label.new(bar_index, high, "השיטה בנויה לגרף 5 דקות (5m)", color = color.new(color.red, 20),
+         textcolor = color.white, style = label.style_label_down)
